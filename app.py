@@ -446,6 +446,23 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
     return store.get_account(acc_id)
 
 
+def _release_engine_page(reusable: bool):
+    release = getattr(engine, "release_current_page", None)
+    if callable(release):
+        release(reusable=reusable)
+    else:
+        engine.close_current_page()
+
+
+def _evict_engine_account(account_id: str | None):
+    evict = getattr(engine, "evict_account", None)
+    if callable(evict) and account_id:
+        try:
+            evict(account_id)
+        except Exception:
+            pass
+
+
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      timeout: int, account_id: str | None):
     """Acquire a generation slot before the account lease; release both after cleanup."""
@@ -460,6 +477,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         last_exc = None
         leased_id = None
         slot_acquired = False
+        task_ok = False
         try:
             slot_acquired = GEN_LOCK.acquire(timeout=timeout)
             if not slot_acquired:
@@ -511,6 +529,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     if cur_id:
                         store.mark(cur_id, True, "")
                         _sync_cookies(cur_id)
+                    task_ok = not stop_event.is_set()
                     return
                 except MuseAuthError as exc:
                     last_exc = exc
@@ -533,18 +552,20 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
             q.put(("error", exc))
         finally:
             try:
-                if leased_id:
-                    ACCOUNT_POOL.release(leased_id)
-                engine.close_current_page()
+                _release_engine_page(reusable=task_ok and not stop_event.is_set())
             except Exception as exc:
                 log.warning("对话清理失败: %s", type(exc).__name__)
             finally:
                 try:
-                    _clear_account_proxy()
+                    if leased_id:
+                        ACCOUNT_POOL.release(leased_id)
                 finally:
-                    if slot_acquired:
-                        GEN_LOCK.release()
-                    q.put(("done", None))
+                    try:
+                        _clear_account_proxy()
+                    finally:
+                        if slot_acquired:
+                            GEN_LOCK.release()
+                        q.put(("done", None))
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -1330,6 +1351,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
     if deadline is None:
         deadline = time.monotonic() + max(1, timeout)
     last_exc = None
+    task_ok = False
     try:
         if on_acquired:
             on_acquired()
@@ -1401,6 +1423,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                                       reference_image=reference_image, **engine_kwargs)
                 store.mark(cur_acc["id"], True, "")
                 _sync_cookies(cur_acc["id"])
+                task_ok = not cancelled()
                 return res, cur_acc["id"]
             except Exception as exc:  # noqa: BLE001 - dispatched below
                 if cancelled():
@@ -1417,10 +1440,14 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             raise first_busy
         raise last_exc
     finally:
-        if cur_acc:
-            ACCOUNT_POOL.release(cur_acc.get("id"))
-        engine.close_current_page()
-        _clear_account_proxy()
+        try:
+            _release_engine_page(reusable=task_ok and not cancelled())
+        finally:
+            try:
+                if cur_acc:
+                    ACCOUNT_POOL.release(cur_acc.get("id"))
+            finally:
+                _clear_account_proxy()
 
 
 def _record_generation_failure(cur_acc: dict, exc: Exception) -> Exception:
@@ -2444,7 +2471,10 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
                 engine._last_http_renew.pop(aid, None)
             _PROXY_TEST_RECEIPTS.pop(aid, None)
         acc = store.update_account(aid, **changes)
-        return store.public_account(acc)
+        should_evict = ("proxy" in req.model_fields_set and changes.get("synced_at") == 0) or req.enabled is False
+    if should_evict:
+        _evict_engine_account(aid)
+    return store.public_account(acc)
 
 
 @app.post("/admin/accounts/{aid}/proxy/test")
@@ -2504,6 +2534,7 @@ def del_account(aid: str, _=Depends(auth)):
     ok = store.delete_account(aid)
     if not ok:
         raise HTTPException(404, "账号不存在")
+    _evict_engine_account(aid)
     with ACCOUNT_POOL.cond:
         _PROXY_TEST_RECEIPTS.pop(aid, None)
     return {"deleted": True, "id": aid}
@@ -2577,6 +2608,7 @@ def update_cookies(aid: str, payload: dict = Body(...), _=Depends(auth)):
                                cookies_exp=exp or None)
     if not acc:
         raise HTTPException(404, "账号不存在")
+    _evict_engine_account(aid)
     return {"ok": True, "id": aid, "cookie_count": len(cookies),
             "expires_at": acc.get("expires_at")}
 
@@ -2992,6 +3024,25 @@ def _warmup_browser_sync():
         GEN_LOCK.release()
 
 
+def _reap_browser_idle_sync():
+    reap = getattr(engine, "reap_expired_warm_pages", None)
+    if callable(reap):
+        reap()
+    maybe_stop = getattr(engine, "maybe_stop_if_idle", None)
+    if callable(maybe_stop):
+        maybe_stop()
+
+
+async def _browser_idle_reaper_loop():
+    """定期回收过期热备标签页并在长时间完全空闲时自动释放 Chromium 进程。"""
+    while True:
+        await asyncio.sleep(20)
+        try:
+            await asyncio.to_thread(_reap_browser_idle_sync)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【浏览器空闲回收】异常: %s", exc)
+
+
 async def _keepalive_loop():
     """后台常驻守护任务：每 15 分钟轮询一次账号健康状态并保持 VM 热备，同时静默同步仓库更新。"""
     log.info("【自动保活守护进程】已启动，检测周期: 15 分钟")
@@ -3315,6 +3366,7 @@ async def _startup():
         _persist_env("MUSE2API_KEY", new_key)
         log.info("🔑 未检测到 MUSE2API_KEY，已自动生成初始密钥: %s", new_key)
     asyncio.create_task(_keepalive_loop())
+    asyncio.create_task(_browser_idle_reaper_loop())
 
 
 @app.on_event("shutdown")

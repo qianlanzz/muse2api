@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections import OrderedDict
 import copy
 import hashlib
 import http.client
@@ -30,6 +31,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from time import monotonic as _monotonic
 import uuid
 import unicodedata
 
@@ -318,6 +320,13 @@ def _open_public_ref_image(url: str):
     raise urllib.error.URLError("参考图重定向次数过多")
 
 
+_BLOCKED_STATIC_URLS = (
+    "*.woff", "*.woff2", "*.ttf", "*.otf", "*.eot",
+    "*google-analytics.com*", "*googletagmanager.com*",
+    "*sentry.io*", "*segment.io*", "*posthog.com*",
+)
+
+
 class MuseEngine:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -326,11 +335,14 @@ class MuseEngine:
         self._local = threading.local()
         self._start_lock = threading.Lock()
         self._active_contexts: set[str] = set()
+        self._leased_contexts: set[str] = set()
         self._contexts_lock = threading.Lock()
+        self._warm_pool: OrderedDict[str, dict] = OrderedDict()
         self._proxy_relays: set[HTTPProxyRelay] = set()
         self._download_dirs: set[str] = set()
         self.proxy_resolver = None
         self._last_http_renew: dict[str, float] = {}
+        self._last_activity_at: float = _monotonic()
         self._log = None
         os.makedirs(cfg.profile_dir, exist_ok=True)
 
@@ -369,31 +381,54 @@ class MuseEngine:
     def _debug_url(self):
         return f"http://127.0.0.1:{self.cfg.cdp_port}/json/version"
 
+    def _touch_activity(self):
+        self._last_activity_at = _monotonic()
+
+    def _chromium_args(self) -> list[str]:
+        viewport = str(getattr(self.cfg, "viewport", "1024,900") or "1024,900").strip()
+        if not re.fullmatch(r"\d{3,4},\d{3,4}", viewport):
+            viewport = "1024,900"
+        args = [
+            self.cfg.chromium,
+            "--headless=new", "--no-sandbox", "--disable-gpu",
+            "--disable-dev-shm-usage", "--disable-background-networking",
+            "--disable-background-timer-throttling",
+            "--disable-extensions", "--disable-sync", "--disable-translate",
+            "--disable-default-apps", "--mute-audio",
+            "--no-first-run", "--no-default-browser-check",
+            "--autoplay-policy=no-user-gesture-required",
+            f"--window-size={viewport}",
+            f"--remote-debugging-port={self.cfg.cdp_port}",
+            "--remote-allow-origins=*",
+            f"--user-data-dir={self.cfg.profile_dir}",
+        ]
+        disk_cache_mb = int(getattr(self.cfg, "disk_cache_mb", 16) or 0)
+        if disk_cache_mb > 0:
+            cache_bytes = disk_cache_mb * 1024 * 1024
+            args.append(f"--disk-cache-size={cache_bytes}")
+            args.append(f"--media-cache-size={cache_bytes}")
+        v8_mb = int(getattr(self.cfg, "v8_max_old_space_mb", 256) or 0)
+        if v8_mb > 0:
+            args.append(f"--js-flags=--max-old-space-size={v8_mb}")
+        args.append("about:blank")
+        return args
+
     def start(self):
         with self._start_lock:
+            self._touch_activity()
             if self.proc and self.proc.poll() is None and self.browser:
                 return
             env = dict(os.environ)
             env.setdefault("HOME", self.cfg.home_dir)
             env["PATH"] = (self.cfg.extra_path + os.pathsep + env.get("PATH", "")) if self.cfg.extra_path else env.get("PATH", "")
-            args = [
-                self.cfg.chromium,
-                "--headless=new", "--no-sandbox", "--disable-gpu",
-                "--disable-dev-shm-usage", "--disable-background-networking",
-                "--no-first-run", "--no-default-browser-check",
-                "--autoplay-policy=no-user-gesture-required",
-                "--window-size=1440,2400",
-                f"--remote-debugging-port={self.cfg.cdp_port}",
-                "--remote-allow-origins=*",
-                f"--user-data-dir={self.cfg.profile_dir}",
-                "about:blank",
-            ]
+            args = self._chromium_args()
             # 尝试复用已有健康 CDP
             if not self.proc:
                 try:
                     v = http_json(self._debug_url(), timeout=1)
                     if v and "webSocketDebuggerUrl" in v:
                         self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
+                        self._touch_activity()
                         return
                 except Exception:
                     pass
@@ -451,33 +486,60 @@ class MuseEngine:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _stop_unlocked(self):
+        with self._contexts_lock:
+            warm_entries = list(self._warm_pool.values())
+            self._warm_pool.clear()
+        for entry in warm_entries:
+            self._dispose_entry(entry)
+        self._close_page()
+        if self.browser:
+            with self._contexts_lock:
+                for ctx_id in list(self._active_contexts):
+                    try:
+                        self.browser.send("Target.disposeBrowserContext", {"browserContextId": ctx_id})
+                    except Exception:
+                        pass
+                self._active_contexts.clear()
+                self._leased_contexts.clear()
+            try:
+                self.browser.close()
+            except Exception:
+                pass
+            self.browser = None
+        self._reap_proc()
+        with self._contexts_lock:
+            relays = list(self._proxy_relays)
+            self._proxy_relays.clear()
+        for relay in relays:
+            relay.close()
+        with self._contexts_lock:
+            download_dirs = list(self._download_dirs)
+            self._download_dirs.clear()
+        for directory in download_dirs:
+            shutil.rmtree(directory, ignore_errors=True)
+
     def stop(self):
         with self._start_lock:
-            self._close_page()
-            if self.browser:
-                with self._contexts_lock:
-                    for ctx_id in list(self._active_contexts):
-                        try:
-                            self.browser.send("Target.disposeBrowserContext", {"browserContextId": ctx_id})
-                        except Exception:
-                            pass
-                    self._active_contexts.clear()
-                try:
-                    self.browser.close()
-                except Exception:
-                    pass
-                self.browser = None
-            self._reap_proc()
+            self._stop_unlocked()
+
+    def maybe_stop_if_idle(self, now: float | None = None) -> bool:
+        now = _monotonic() if now is None else now
+        self.reap_expired_warm_pages(now=now)
+        idle_sec = int(getattr(self.cfg, "idle_shutdown_sec", 0) or 0)
+        if idle_sec <= 0:
+            return False
+        with self._start_lock:
+            if self.proc is None and self.browser is None:
+                return False
             with self._contexts_lock:
-                relays = list(self._proxy_relays)
-                self._proxy_relays.clear()
-            for relay in relays:
-                relay.close()
-            with self._contexts_lock:
-                download_dirs = list(self._download_dirs)
-                self._download_dirs.clear()
-            for directory in download_dirs:
-                shutil.rmtree(directory, ignore_errors=True)
+                if self._leased_contexts:
+                    return False
+                if (now - self._last_activity_at) < idle_sec:
+                    return False
+            log.info("Chromium 空闲超过 %d 秒，自动释放浏览器进程以节省内存", idle_sec)
+            self._stop_unlocked()
+            return True
 
     # ---------------- 页面 ----------------
     @property
@@ -491,6 +553,88 @@ class MuseEngine:
         with self._contexts_lock:
             self._download_dirs.add(directory)
         return directory
+
+    def _dispose_entry(self, entry: dict):
+        p = entry.get("page")
+        ctx_id = entry.get("context_id")
+        if p:
+            try:
+                p.close()
+            except Exception:
+                pass
+        if ctx_id and self.browser:
+            try:
+                self.browser.send("Target.disposeBrowserContext", {"browserContextId": ctx_id})
+            except Exception:
+                pass
+        if ctx_id:
+            with self._contexts_lock:
+                self._active_contexts.discard(ctx_id)
+                self._leased_contexts.discard(ctx_id)
+        relay = entry.get("proxy_relay")
+        if relay:
+            try:
+                relay.close()
+            except Exception:
+                pass
+            with self._contexts_lock:
+                self._proxy_relays.discard(relay)
+        directory = entry.get("download_dir")
+        if directory:
+            shutil.rmtree(directory, ignore_errors=True)
+            with self._contexts_lock:
+                self._download_dirs.discard(directory)
+
+    def reap_expired_warm_pages(self, now: float | None = None) -> int:
+        now = _monotonic() if now is None else now
+        pool_size = int(getattr(self.cfg, "warm_pool_size", 2) or 0)
+        ttl = int(getattr(self.cfg, "warm_tab_ttl", 180) or 0)
+        expired: list[dict] = []
+        with self._contexts_lock:
+            for aid in list(self._warm_pool.keys()):
+                entry = self._warm_pool[aid]
+                if pool_size <= 0 or ttl <= 0 or (now - entry["last_used_at"] > ttl):
+                    expired.append(self._warm_pool.pop(aid))
+        for entry in expired:
+            self._dispose_entry(entry)
+        return len(expired)
+
+    def evict_account(self, account_id: str | None) -> bool:
+        if not account_id:
+            return False
+        with self._contexts_lock:
+            entry = self._warm_pool.pop(account_id, None)
+        if not entry:
+            return False
+        self._dispose_entry(entry)
+        return True
+
+    def _checkout_warm_page(self, account_id: str | None, proxy: dict | None) -> bool:
+        if not account_id:
+            return False
+        pool_size = int(getattr(self.cfg, "warm_pool_size", 2) or 0)
+        ttl = int(getattr(self.cfg, "warm_tab_ttl", 180) or 0)
+        with self._contexts_lock:
+            entry = self._warm_pool.pop(account_id, None)
+        if not entry:
+            return False
+        now = _monotonic()
+        if (pool_size <= 0 or ttl <= 0
+                or (now - entry["last_used_at"] > ttl)
+                or entry.get("proxy_config") != proxy):
+            self._dispose_entry(entry)
+            return False
+        local = self._ensure_local()
+        self.page = entry["page"]
+        self.current_context_id = entry["context_id"]
+        self.current_acc_id = account_id
+        local.proxy_config = entry.get("proxy_config")
+        local.proxy_relay = entry.get("proxy_relay")
+        local.download_dir = entry.get("download_dir")
+        with self._contexts_lock:
+            self._leased_contexts.add(entry["context_id"])
+        self._touch_activity()
+        return True
 
     def _close_page(self):
         """关闭当前线程专属的页面并销毁隔离的 BrowserContext，彻底释放内存与 Session。"""
@@ -507,8 +651,10 @@ class MuseEngine:
                 self.browser.send("Target.disposeBrowserContext", {"browserContextId": ctx_id})
             except Exception:
                 pass
+        if ctx_id:
             with self._contexts_lock:
                 self._active_contexts.discard(ctx_id)
+                self._leased_contexts.discard(ctx_id)
             self.current_context_id = None
         self.current_acc_id = None
         local = self._ensure_local()
@@ -550,6 +696,7 @@ class MuseEngine:
             self.current_context_id = ctx_id
             with self._contexts_lock:
                 self._active_contexts.add(ctx_id)
+                self._leased_contexts.add(ctx_id)
             t_res = self.browser.send("Target.createTarget", {
                 "url": "about:blank", "browserContextId": ctx_id,
             })
@@ -559,6 +706,11 @@ class MuseEngine:
             ws_url = f"ws://127.0.0.1:{self.cfg.cdp_port}/devtools/page/{target_id}"
             page = CDP(ws_url, timeout=180)
             page.send("Network.enable")
+            if getattr(self.cfg, "block_static_assets", True):
+                try:
+                    page.send("Network.setBlockedURLs", {"urls": list(_BLOCKED_STATIC_URLS)})
+                except Exception:
+                    pass
             page.send("Page.enable")
             page.send("Runtime.enable")
             page.send("Browser.setDownloadBehavior", {
@@ -831,11 +983,14 @@ class MuseEngine:
             log.warning("保存轮换后的 cookie 失败 %s: %s", account_id, e)
 
     def ensure_page(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
+        self._touch_activity()
         resolver = getattr(self, "proxy_resolver", None)
         local = self._ensure_local()
         # A lease snapshots routing; a concurrent config edit must never change its exit.
         proxy = copy.deepcopy(local.proxy_snapshot if hasattr(local, "proxy_snapshot")
                               else resolver(account_id) if resolver and account_id else None)
+        if self.page is None and account_id:
+            self._checkout_warm_page(account_id, proxy)
         if (self.page is not None
                 and getattr(self._ensure_local(), "proxy_config", None) == proxy
                 and (account_id is None or getattr(self, "current_acc_id", None) == account_id)):
@@ -899,8 +1054,48 @@ class MuseEngine:
                                 "请用浏览器扩展重新导入 cookie")
         raise MuseGenerationError("muse.ai 页面加载超时（未出现聊天输入框），请检查服务器网络后重试；未确认会话失效")
 
+    def release_current_page(self, reusable: bool = True):
+        """释放当前线程页面；成功任务且未满池时放回按账号索引的热备 LRU 池，否则立即销毁。"""
+        self._touch_activity()
+        pool_size = int(getattr(self.cfg, "warm_pool_size", 2) or 0)
+        ttl = int(getattr(self.cfg, "warm_tab_ttl", 180) or 0)
+        local = self._ensure_local()
+        p = self.page
+        ctx_id = self.current_context_id
+        acc_id = self.current_acc_id
+        if reusable and pool_size > 0 and ttl > 0 and p is not None and ctx_id and acc_id and self.browser:
+            entry = {
+                "page": p,
+                "context_id": ctx_id,
+                "proxy_config": copy.deepcopy(getattr(local, "proxy_config", None)),
+                "proxy_relay": getattr(local, "proxy_relay", None),
+                "download_dir": getattr(local, "download_dir", None),
+                "last_used_at": _monotonic(),
+            }
+            self.page = None
+            self.current_context_id = None
+            self.current_acc_id = None
+            local.proxy_config = None
+            local.proxy_relay = None
+            local.download_dir = None
+            evicted: list[dict] = []
+            with self._contexts_lock:
+                self._leased_contexts.discard(ctx_id)
+                prev = self._warm_pool.pop(acc_id, None)
+                if prev:
+                    evicted.append(prev)
+                self._warm_pool[acc_id] = entry
+                while len(self._warm_pool) > pool_size:
+                    _, old = self._warm_pool.popitem(last=False)
+                    evicted.append(old)
+            for old in evicted:
+                self._dispose_entry(old)
+            return
+        self._close_page()
+
     def close_current_page(self):
         """显式释放当前线程所持有的页面和隔离上下文。"""
+        self._touch_activity()
         self._close_page()
 
     def refresh(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
@@ -1817,14 +2012,16 @@ class MuseEngine:
         t_sent = time.time()
         deadline = t_sent + timeout
         first_token_deadline = min(deadline, t_sent + 40.0)
-        sent, last, stable = "", None, 0
+        sent, last = "", None
         got_first = False
 
-        # 1. 等待助手生成并开始吐字（高频 60ms 采样，捕获到首批增量文字瞬间 yield 出去）
+        # 1. 等待助手生成并开始吐字（自适应轮询：首阶段高频捕获首字，久等自动降频省 CPU）
         while time.time() < first_token_deadline:
             if stop_event is not None and stop_event.is_set():
                 return
-            time.sleep(0.06)
+            wait_elapsed = time.time() - t_sent
+            step = 0.06 if wait_elapsed < 2.0 else (0.12 if wait_elapsed < 8.0 else 0.20)
+            time.sleep(step)
             cnt, cur, has_stop = self._poll_chat()
             if not cur or (cnt <= base_agent and cur == base_text):
                 if time.time() - t_sent > 14.0:
@@ -1847,11 +2044,15 @@ class MuseEngine:
         if not got_first:
             raise MuseGenerationError("等待助手首字响应超时")
 
-        # 2. 持续捕获增量文本
+        # 2. 持续捕获增量文本（基于真实空闲时长与自适应步长，兼顾低 IPC 与长思考不截断）
+        idle_since = _monotonic()
+        idle_stop_sec = float(getattr(self.cfg, "chat_idle_stop_sec", 12.0) or 12.0)
         while time.time() < deadline:
             if stop_event is not None and stop_event.is_set():
                 return
-            time.sleep(0.06)
+            idle_dur = _monotonic() - idle_since
+            step = 0.08 if idle_dur < 0.4 else (0.15 if idle_dur < 2.0 else 0.25)
+            time.sleep(step)
             cnt, cur, has_stop = self._poll_chat()
             if not cur:
                 continue
@@ -1861,14 +2062,15 @@ class MuseEngine:
                 if delta:
                     sent = cur
                     yield delta
-                last, stable = cur, 0
+                last = cur
+                idle_since = _monotonic()
             else:
-                stable += 1
-                # Stop 按钮消失说明前端生成彻底结束，连续 3 次（约 0.18s）无新文本即正常退出
-                if not has_stop and stable >= 3:
+                idle_dur = _monotonic() - idle_since
+                # Stop 按钮消失说明前端生成彻底结束，短暂停留确认无尾部增量即退出
+                if not has_stop and idle_dur >= 0.25:
                     return
-                # Stop 按钮仍在时绝不过早截断（模型思考、代码块或网络抖动），允许等待至 stable >= 80（约 5s）防卡死
-                if has_stop and stable >= 80:
+                # Stop 按钮仍在时允许较长静默（模型思考/后台检索/网络抖动），超时后再兜底退出
+                if has_stop and idle_dur >= idle_stop_sec:
                     return
 
         raise MuseGenerationError("等待助手回复超时")

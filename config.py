@@ -36,6 +36,18 @@ def _env(key: str, default: str) -> str:
     return os.environ.get(key, default)
 
 
+def _env_bool(key: str, default: bool) -> bool:
+    raw = os.environ.get(key)
+    if raw is None:
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 def _detect_chromium() -> str:
     """优先使用 MUSE2API_CHROMIUM；若未设置或路径不存在，则自动探测系统已安装的 Chromium/Chrome。"""
     configured = os.environ.get("MUSE2API_CHROMIUM", "").strip()
@@ -131,6 +143,26 @@ class Config:
     # 保持会话活性不失效，但依然不会参与正常业务生图、生视频与对话轮转调度。
     keepalive_disabled_accounts: bool = field(
         default_factory=lambda: _env("MUSE2API_KEEPALIVE_DISABLED_ACCOUNTS", "0").strip() != "0")
+
+    # 内存与并发优化（Tier 1 & Tier 2）
+    viewport: str = field(
+        default_factory=lambda: _env("MUSE2API_VIEWPORT", "1024,900").strip() or "1024,900")
+    v8_max_old_space_mb: int = field(
+        default_factory=lambda: max(0, int(_env("MUSE2API_V8_MAX_OLD_SPACE_MB", "256"))))
+    disk_cache_mb: int = field(
+        default_factory=lambda: max(0, int(_env("MUSE2API_DISK_CACHE_MB", "16"))))
+    block_static_assets: bool = field(
+        default_factory=lambda: _env_bool("MUSE2API_BLOCK_STATIC_ASSETS", True))
+    idle_shutdown_sec: int = field(
+        default_factory=lambda: max(0, int(_env("MUSE2API_IDLE_SHUTDOWN_SEC", "300"))))
+    warm_pool_size: int = field(
+        default_factory=lambda: max(0, int(
+            _env("MUSE2API_WARM_POOL_SIZE",
+                 str(min(2, max(1, int(_env("MUSE2API_CONCURRENCY", "8")))))))))
+    warm_tab_ttl: int = field(
+        default_factory=lambda: max(0, int(_env("MUSE2API_WARM_TAB_TTL", "180"))))
+    chat_idle_stop_sec: float = field(
+        default_factory=lambda: max(2.0, float(_env("MUSE2API_CHAT_IDLE_STOP_SEC", "12"))))
 
     @property
     def data_dir(self) -> str:
