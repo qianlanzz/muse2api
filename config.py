@@ -144,6 +144,12 @@ class Config:
     keepalive_disabled_accounts: bool = field(
         default_factory=lambda: _env("MUSE2API_KEEPALIVE_DISABLED_ACCOUNTS", "0").strip() != "0")
 
+    # 存储清理：临时下载目录默认保留 2 小时；历史媒体默认 0（永久保留，可按天数开启自动清理）
+    download_temp_ttl: int = field(
+        default_factory=lambda: max(600, int(_env("MUSE2API_DOWNLOAD_TEMP_TTL", "7200"))))
+    media_retention_days: int = field(
+        default_factory=lambda: max(0, int(_env("MUSE2API_MEDIA_RETENTION_DAYS", "0"))))
+
     # 内存与并发优化（Tier 1 & Tier 2）
     viewport: str = field(
         default_factory=lambda: _env("MUSE2API_VIEWPORT", "1024,900").strip() or "1024,900")
@@ -162,7 +168,7 @@ class Config:
     warm_tab_ttl: int = field(
         default_factory=lambda: max(0, int(_env("MUSE2API_WARM_TAB_TTL", "180"))))
     chat_idle_stop_sec: float = field(
-        default_factory=lambda: max(2.0, float(_env("MUSE2API_CHAT_IDLE_STOP_SEC", "12"))))
+        default_factory=lambda: max(2.0, float(_env("MUSE2API_CHAT_IDLE_STOP_SEC", "90"))))
 
     @property
     def data_dir(self) -> str:

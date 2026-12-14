@@ -370,6 +370,39 @@ class MemoryAndPoolTests(unittest.TestCase):
                 app.del_account(aid)
                 self.assertEqual(evict_calls, [aid, aid])
 
+    def test_onetap_renewal_evicts_warm_pool(self):
+        with tempfile.TemporaryDirectory(prefix="muse-onetap-evict-") as tmpdir:
+            import app
+            from store import Store
+            temp_cfg = self._make_cfg(tmpdir)
+            temp_cfg.ensure_dirs()
+            temp_store = Store(temp_cfg)
+            acc = temp_store.add_account({"hatch_sess": "old-sess"}, label="ot-evict")
+            aid = acc["id"]
+            evict_calls: list[str] = []
+
+            with patch.object(app, "store", temp_store), \
+                 patch.object(app.engine, "evict_account", side_effect=lambda x: evict_calls.append(x) or True):
+                with patch.object(app.engine, "renew_session_http", return_value={
+                    "ok": True,
+                    "one_tap_renewed": False,
+                    "cookies": {"hatch_sess": "old-sess"},
+                    "cookies_exp": {},
+                    "vm_state": "RUNNING",
+                }):
+                    app._renew_and_persist(aid, wake_vm=False, force=True)
+                self.assertEqual(evict_calls, [])
+
+                with patch.object(app.engine, "renew_session_http", return_value={
+                    "ok": True,
+                    "one_tap_renewed": True,
+                    "cookies": {"hatch_sess": "new-sess"},
+                    "cookies_exp": {},
+                    "vm_state": "RUNNING",
+                }):
+                    app._renew_and_persist(aid, wake_vm=False, force=True)
+                self.assertEqual(evict_calls, [aid])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
